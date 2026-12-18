@@ -24,9 +24,22 @@ final class TVController: ObservableObject {
 
     /// Called by the power monitor. Ignores repeated events for the same state.
     func screensChanged(on: Bool) {
-        guard desiredOn != on else { return }
-        setAll(on: on)
+        if on {
+            guard desiredOn != true else { return }
+            setAll(on: true)
+        } else if desiredOn == false {
+            // Already meant to be off, but a TV may have been switched back on since (a remote
+            // screen-sharing session wakes the displays, the TV remote, a failed earlier attempt).
+            // Off is idempotent, so re-send it, except to TVs still working on it.
+            for tv in store.tvs where tv.enabled && statuses[tv.id] != Self.turningOffStatus {
+                set(tv.id, on: false)
+            }
+        } else {
+            setAll(on: false)
+        }
     }
+
+    private static let turningOffStatus = "Turning off…"
 
     /// Manual trigger (menu / test buttons); always acts.
     func setAll(on: Bool) {
@@ -106,17 +119,32 @@ final class TVController: ObservableObject {
 
     private func turnOff(_ id: UUID) async {
         guard let tv = store.tv(id) else { return }
-        setStatus(id, "Turning off…")
-        let client = tv.tvType.makeConnection(host: tv.ip, credential: tv.clientKey)
-        defer { client.close() }
-        do {
-            try await client.connect(pairingTimeout: 5)
-            persistKey(id, client)
-            try await client.turnOff(mode: tv.mode)
-            setStatus(id, "Off")
-        } catch {
-            log.error("turnOff \(tv.name) failed: \(error.localizedDescription)")
-            setStatus(id, "Turn off failed: \(error.localizedDescription)")
+        setStatus(id, Self.turningOffStatus)
+        // Retry like turnOn does: one TV can be briefly unreachable (network settling after a
+        // screen-sharing session, TV still busy) while the others respond immediately.
+        let deadline = Date().addingTimeInterval(60)
+        var lastError = "TV did not respond"
+        while !Task.isCancelled, Date() < deadline {
+            let client = tv.tvType.makeConnection(host: tv.ip, credential: tv.clientKey)
+            do {
+                try await client.connect(pairingTimeout: 5)
+                persistKey(id, client)
+                // A newer on/off request replaced this task while we were connecting; never
+                // send a stale command after it.
+                guard !Task.isCancelled else { client.close(); return }
+                try await client.turnOff(mode: tv.mode)
+                client.close()
+                setStatus(id, "Off")
+                return
+            } catch {
+                lastError = error.localizedDescription
+                client.close()
+                try? await Task.sleep(nanoseconds: 2_000_000_000)
+            }
+        }
+        if !Task.isCancelled {
+            log.error("turnOff \(tv.name) failed: \(lastError)")
+            setStatus(id, "Turn off failed: \(lastError)")
         }
     }
 
@@ -136,6 +164,7 @@ final class TVController: ObservableObject {
             do {
                 try await client.connect(pairingTimeout: 5)
                 persistKey(id, client)
+                guard !Task.isCancelled else { client.close(); return }
                 try await client.turnOn(mode: tv.mode, input: tv.inputId)
                 client.close()
                 setStatus(id, "On (\(tv.inputId))")
